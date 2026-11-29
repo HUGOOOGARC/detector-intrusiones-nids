@@ -1,9 +1,16 @@
+import gc
 import joblib
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from sklearn.compose import ColumnTransformer
+from sklearn.datasets import fetch_kddcup99
+from sklearn.ensemble import IsolationForest, RandomForestClassifier
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 st.set_page_config(
     page_title="NIDS IA · Centro de Operaciones de Seguridad",
@@ -12,9 +19,119 @@ st.set_page_config(
 )
 
 
-@st.cache_resource
+def entrenar_en_servidor():
+    datos_kdd = fetch_kddcup99(percent10=True, as_frame=True)
+    df = datos_kdd.frame
+
+    for col in df.select_dtypes(include=["object"]).columns:
+        df[col] = df[col].apply(
+            lambda x: x.decode("utf-8") if isinstance(x, bytes) else str(x)
+        )
+
+    cols_cat = ["protocol_type", "service", "flag"]
+    cols_num = [
+        "duration",
+        "src_bytes",
+        "dst_bytes",
+        "count",
+        "srv_count",
+        "serror_rate",
+        "dst_host_srv_count",
+    ]
+
+    for col in cols_num:
+        df[col] = pd.to_numeric(df[col])
+
+    mapa_ataques = {
+        "normal.": "Normal",
+        "neptune.": "Ataque DoS",
+        "smurf.": "Ataque DoS",
+        "back.": "Ataque DoS",
+        "teardrop.": "Ataque DoS",
+        "pod.": "Ataque DoS",
+        "land.": "Ataque DoS",
+        "satan.": "Escaneo (Probe)",
+        "ipsweep.": "Escaneo (Probe)",
+        "portsweep.": "Escaneo (Probe)",
+        "nmap.": "Escaneo (Probe)",
+    }
+    df["categoria"] = df["labels"].apply(
+        lambda x: mapa_ataques.get(x, "Intrusión / Acceso")
+    )
+
+    servicios_top = ["http", "private", "domain_u", "smtp", "ftp_data", "ecr_i", "other"]
+    df["service"] = df["service"].apply(lambda s: s if s in servicios_top else "other")
+
+    X = df[cols_cat + cols_num].copy()
+    y = df["categoria"].copy()
+    total_registros = len(df)
+
+    # Liberar memoria del dataset completo
+    del datos_kdd, df
+    gc.collect()
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    preprocesador = ColumnTransformer(
+        transformers=[
+            ("num", StandardScaler(), cols_num),
+            ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), cols_cat),
+        ]
+    )
+
+    X_train_proc = preprocesador.fit_transform(X_train)
+    X_test_proc = preprocesador.transform(X_test)
+
+    clf_rf = RandomForestClassifier(
+        n_estimators=60,
+        max_depth=14,
+        class_weight="balanced",
+        random_state=42,
+        n_jobs=-1,
+    )
+    clf_rf.fit(X_train_proc, y_train)
+
+    y_pred = clf_rf.predict(X_test_proc)
+    acc = accuracy_score(y_test, y_pred)
+    reporte_dict = classification_report(y_test, y_pred, output_dict=True)
+    matriz_conf = confusion_matrix(y_test, y_pred, labels=clf_rf.classes_)
+
+    X_solo_normal = X_train_proc[y_train == "Normal"][:20000]
+    iso_forest = IsolationForest(
+        n_estimators=100,
+        contamination=0.05,
+        random_state=42,
+        n_jobs=-1,
+    )
+    iso_forest.fit(X_solo_normal)
+
+    return {
+        "preprocesador": preprocesador,
+        "clasificador_rf": clf_rf,
+        "detector_anomalias": iso_forest,
+        "cols_cat": cols_cat,
+        "cols_num": cols_num,
+        "metricas": {
+            "accuracy": round(acc * 100, 2),
+            "total_registros": total_registros,
+            "registros_test": len(X_test),
+            "clases": list(clf_rf.classes_),
+            "matriz_confusion": matriz_conf.tolist(),
+            "reporte": reporte_dict,
+        },
+    }
+
+
+@st.cache_resource(show_spinner="⚙️ Inicializando motores de IA y telemetría de red...")
 def cargar_sistema_nids():
-    return joblib.load("modelo_nids.joblib")
+    try:
+        return joblib.load("modelo_nids.joblib")
+    except Exception:
+        # Si existe incompatibilidad entre la versión de scikit-learn de Colab y la del servidor,
+        # entrena el pipeline nativamente en este entorno y lo mantiene en caché.
+        return entrenar_en_servidor()
 
 
 artefacto = cargar_sistema_nids()
@@ -48,7 +165,6 @@ def aplicar_escenario(escenario):
         st.session_state[k] = v
 
 
-# Analizador heurístico complementario (traduce números a diagnóstico de redes TCP/IP)
 def explicar_comportamiento_red(datos):
     hallazgos = []
     if datos["flag"] == "S0" and datos["serror_rate"] >= 0.7:
@@ -263,12 +379,10 @@ with tab_sim:
     fila_df = pd.DataFrame([datos_actuales])
     X_proc = preprocesador.transform(fila_df)
 
-    # Inferencia Motor 1 (Supervisado)
     pred_clase = clf_rf.predict(X_proc)[0]
     probs = clf_rf.predict_proba(X_proc)[0]
     clases = clf_rf.classes_
 
-    # Inferencia Motor 2 (No Supervisado)
     score_iso = float(iso_forest.decision_function(X_proc)[0])
     indice_anomalia = round(min(max((0.15 - score_iso) * 200, 0), 100), 1)
     es_anomalia = indice_anomalia >= sensibilidad_zd
@@ -481,4 +595,4 @@ with tab_xai:
             fig_cm.update_layout(paper_bgcolor="rgba(0,0,0,0)")
             st.plotly_chart(fig_cm, use_container_width=True)
         else:
-            st.info("Entrena el modelo con el script V2 para visualizar la matriz de confusión.")
+            st.info("Entrena el modelo para visualizar la matriz de confusión.")
